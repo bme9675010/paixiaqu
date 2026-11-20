@@ -88,7 +88,8 @@ async function loadGroupData(env, fs, gid, lastChangeMs, nowMs) {
 // 台灣沒有日光節約,所以把時間平移 +8 小時,用 UTC 當作台灣時間計算,算完再平移回來。
 const TPE_OFFSET = 8 * 3600000;
 function occurrencesInTaipei(ev, rangeStart, rangeEnd) {
-  const shifted = { ...ev, startAt: ev.startAt + TPE_OFFSET, endAt: ev.endAt + TPE_OFFSET };
+  // startAt/endAt 在 Firestore 裡是 ISO 字串(不是數字),要先轉成毫秒再平移,不能直接相加
+  const shifted = { ...ev, startAt: new Date(ev.startAt).getTime() + TPE_OFFSET, endAt: new Date(ev.endAt).getTime() + TPE_OFFSET };
   return occurrencesInRange(shifted, new Date(rangeStart.getTime() + TPE_OFFSET), new Date(rangeEnd.getTime() + TPE_OFFSET))
     .map(o => ({ start: new Date(o.start.getTime() - TPE_OFFSET), end: new Date(o.end.getTime() - TPE_OFFSET) }));
 }

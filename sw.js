@@ -1,5 +1,5 @@
 // Service Worker — 離線快取 + 通知
-const CACHE = 'paixiaqu-v50';
+const CACHE = 'paixiaqu-v51';
 const ASSETS = [
   './',
   './index.html',
@@ -44,13 +44,25 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('push', (e) => {
   let data = { title: '📅 排下去', body: '你有新的行程通知' };
   try { data = e.data.json(); } catch {}
-  e.waitUntil(self.registration.showNotification(data.title, { body: data.body, icon: './icons/icon-192.png' }));
+  e.waitUntil(self.registration.showNotification(data.title, {
+    body: data.body, icon: './icons/icon-192.png',
+    data: { eventId: data.eventId || null, occMs: data.occMs || null }, // 點通知時用來打開那筆行程
+  }));
 });
 
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
-  e.waitUntil(clients.matchAll({ type: 'window' }).then(list => {
-    for (const c of list) { if ('focus' in c) return c.focus(); }
-    return clients.openWindow('./');
+  const { eventId, occMs } = e.notification.data || {};
+  const url = eventId ? `./?event=${encodeURIComponent(eventId)}${occMs ? '&occ=' + occMs : ''}` : './';
+  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async list => {
+    for (const c of list) {
+      if ('focus' in c) {
+        await c.focus();
+        // App 已經開著:用訊息叫它打開那筆行程(不重新載入,比較快)
+        if (eventId) c.postMessage({ type: 'openEvent', eventId, occMs });
+        return;
+      }
+    }
+    return clients.openWindow(url);
   }));
 });

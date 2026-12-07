@@ -200,6 +200,19 @@ async function init() {
   });
   renderSettings();
 
+  // 點通知打開 App:網址帶 ?event=ID&occ=時間,直接跳到那筆行程
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('event')) {
+    history.replaceState(null, '', location.pathname);
+    openEventFromNotification(qs.get('event'), +qs.get('occ') || null);
+  }
+  // App 已經開著(在背景)時,Service Worker 會改用訊息通知要打開哪一筆
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'openEvent') openEventFromNotification(e.data.eventId, e.data.occMs || null);
+    });
+  }
+
   // 從邀請連結(?join=CODE)打開的話,自動帶入邀請碼並打開設定頁的家人共享區塊
   const joinCode = new URLSearchParams(location.search).get('join');
   if (joinCode) {
@@ -211,6 +224,21 @@ async function init() {
       toast('偵測到邀請連結,按「加入」即可');
     }, 300);
   }
+}
+
+// 從通知打開某筆行程:切到那天並打開詳情。
+// 家人剛新增的行程可能還沒同步到這台手機,所以找不到時每 0.5 秒重試,最多等 8 秒。
+async function openEventFromNotification(eventId, occMs, tries = 0) {
+  const ev = events.find(e => e.id === eventId && !e.deleted);
+  if (!ev) {
+    if (tries < 16) setTimeout(() => openEventFromNotification(eventId, occMs, tries + 1), 500);
+    else toast('找不到這筆行程(可能已被刪除)');
+    return;
+  }
+  const d = new Date(occMs || ev.start);
+  cursor = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  render();
+  showDetail(eventId, occMs || undefined);
 }
 
 // ── 畫面渲染 ──
@@ -1305,7 +1333,7 @@ async function saveEvent() {
       events = await db.getAll('events');
       sync.pushEvent(orig);
       sync.pushEvent(single);
-      sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`);
+      sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`, single);
       closeEventForm();
       render();
       toast('已修改這一次 ✅');
@@ -1331,7 +1359,7 @@ async function saveEvent() {
       events = await db.getAll('events');
       sync.pushEvent(orig);
       sync.pushEvent(newSeries);
-      sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`);
+      sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`, newSeries);
       closeEventForm();
       render();
       toast('已更新這次以後的行程 ✅');
@@ -1349,7 +1377,7 @@ async function saveEvent() {
     await db.put('events', ev);
     events = await db.getAll('events');
     sync.pushEvent(ev);
-    sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`);
+    sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} 修改了「${title}」`, ev);
     closeEventForm();
     render();
     toast('已更新所有重複 ✅');
@@ -1370,7 +1398,7 @@ async function saveEvent() {
   await db.put('events', ev);
   events = await db.getAll('events');
   sync.pushEvent(ev);
-  sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} ${editingEvent ? '修改了' : '新增了'}「${title}」`);
+  sync.notifyGroup('📅 排下去', `${sync.getMemberName(sync.getUid())} ${editingEvent ? '修改了' : '新增了'}「${title}」`, ev);
   closeEventForm();
   render();
   toast(editingEvent ? '已更新' : '已新增行程 ✅');
@@ -1728,7 +1756,7 @@ function checkReminders() {
         try {
           if (navigator.serviceWorker && navigator.serviceWorker.ready) {
             navigator.serviceWorker.ready.then(reg =>
-              reg.showNotification('📅 ' + o.ev.title, { body: `${timeStr} · ${calById(o.ev.calendarId).name}`, tag: key }));
+              reg.showNotification('📅 ' + o.ev.title, { body: `${timeStr} · ${calById(o.ev.calendarId).name}`, tag: key, data: { eventId: o.ev.id, occMs: o.start.getTime() } }));
           } else {
             new Notification('📅 ' + o.ev.title, { body: `${timeStr} · ${calById(o.ev.calendarId).name}` });
           }

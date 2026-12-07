@@ -34,7 +34,7 @@ export default {
 async function handleNotify(req, env) {
   let body;
   try { body = await req.json(); } catch { return new Response('bad json', { status: 400 }); }
-  const { groupId, excludeUid, title, text } = body || {};
+  const { groupId, excludeUid, title, text, eventId, occMs } = body || {};
   if (!groupId || !title || !text) return new Response('missing fields', { status: 400 });
 
   const serviceAccount = JSON.parse(env.GCP_SERVICE_ACCOUNT_JSON);
@@ -48,7 +48,7 @@ async function handleNotify(req, env) {
     try {
       await sendWebPush(
         pushSub,
-        { title, body: text },
+        { title, body: text, eventId: eventId || null, occMs: occMs || null },
         { vapidPublicKey: env.VAPID_PUBLIC_KEY, vapidPrivateKey: env.VAPID_PRIVATE_KEY, vapidSubject: env.VAPID_SUBJECT, ttl: 3600 }
       );
       sent++;
@@ -131,7 +131,7 @@ async function run(env) {
         for (const [slotName, mins] of slots) {
           const fireAt = occ.start.getTime() - mins * 60000;
           if (fireAt <= nowMs && fireAt > nowMs - WINDOW_MS) {
-            dueList.push({ ev, occ, key: `${eventId}_${occ.start.getTime()}_${slotName}` });
+            dueList.push({ ev, eventId, occ, key: `${eventId}_${occ.start.getTime()}_${slotName}` });
           }
         }
       }
@@ -151,9 +151,9 @@ async function run(env) {
     let subsChanged = false;
     for (const sub of subs) {
       const pushSub = { endpoint: sub.data.endpoint, p256dh: sub.data.p256dh, auth: sub.data.auth };
-      for (const { ev, occ } of toSend) {
+      for (const { ev, eventId, occ } of toSend) {
         const timeStr = ev.allDay ? '今天' : timeFmt.format(occ.start);
-        const payload = { title: '📅 ' + ev.title, body: timeStr };
+        const payload = { title: '📅 ' + ev.title, body: timeStr, eventId, occMs: occ.start.getTime() };
         try {
           await sendWebPush(
             pushSub,

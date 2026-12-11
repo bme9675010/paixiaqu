@@ -1,6 +1,12 @@
 import { sendWebPush } from './webpush.js';
 import { makeFirestoreClient } from './firestore.js';
 import { occurrencesInRange } from './occurrences.js';
+import { syncToGoogle } from './gcal.js';
+
+// 哪些群組要同步到哪個 Google 日曆:wrangler.jsonc 的 GCAL_CALENDARS = {"群組id": "日曆id"}
+function gcalTarget(env, gid) {
+  try { return JSON.parse(env.GCAL_CALENDARS || '{}')[gid] || null; } catch { return null; }
+}
 
 const WINDOW_MS = 6 * 60 * 1000; // cron 每 5 分鐘跑一次,用 6 分鐘視窗確保不漏掉、留一點緩衝(實際去重靠 notifiedReminders,不靠這個視窗)
 const timeFmt = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -15,11 +21,11 @@ export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(run(env));
   },
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
     if (req.method === 'POST' && url.pathname === '/notify') {
-      const resp = await handleNotify(req, env);
+      const resp = await handleNotify(req, env, ctx);
       for (const [k, v] of Object.entries(CORS_HEADERS)) resp.headers.set(k, v);
       return resp;
     }
@@ -31,7 +37,7 @@ export default {
 
 // 有人在 App 裡新增/修改行程時,前端會呼叫這個端點,立即通知群組裡「除了自己以外」的其他裝置
 // (跟提醒推播是分開的機制:提醒是排程到期才發,這個是動作發生當下就發)
-async function handleNotify(req, env) {
+async function handleNotify(req, env, ctx) {
   let body;
   try { body = await req.json(); } catch { return new Response('bad json', { status: 400 }); }
   const { groupId, excludeUid, title, text, eventId, occMs } = body || {};
@@ -40,6 +46,18 @@ async function handleNotify(req, env) {
   const serviceAccount = JSON.parse(env.GCP_SERVICE_ACCOUNT_JSON);
   const fs = makeFirestoreClient(serviceAccount, env.FIREBASE_PROJECT_ID);
   const subs = await fs.listDocs(`groups/${groupId}/pushSubscriptions`).catch(() => []);
+
+  // 有人改行程 → 順便同步到 Google 日曆(等幾秒讓 App 的寫入先完成)
+  const calId = gcalTarget(env, groupId);
+  if (calId && ctx) {
+    ctx.waitUntil((async () => {
+      await new Promise(r => setTimeout(r, 5000));
+      const [events, cals, tags] = await Promise.all([
+        fs.listDocs(`groups/${groupId}/events`), fs.listDocs(`groups/${groupId}/calendars`), fs.listDocs(`groups/${groupId}/personTags`),
+      ]);
+      await syncToGoogle(env, serviceAccount, groupId, calId, events, namesOf(cals, tags));
+    })().catch(e => console.error('Google 日曆即時同步失敗', e.message)));
+  }
 
   let sent = 0;
   for (const sub of subs) {
@@ -65,6 +83,13 @@ async function handleNotify(req, env) {
 // 否則每 5 分鐘的檢查只花 1 次讀取(列出群組)。Firestore 免費額度是每天 5 萬次讀取,照筆數計。
 const CACHE_MAX_AGE_MS = 30 * 60 * 1000; // 保險:就算沒偵測到變動,30 分鐘也強制重讀一次(相容還沒更新的舊版 App)
 
+function namesOf(cals, tags) {
+  const calendars = {}, tagMap = {};
+  for (const c of cals) if (!c.data.deleted) calendars[c.id] = c.data.name;
+  for (const t of tags) if (!t.data.deleted) tagMap[t.id] = t.data.name;
+  return { calendars, tags: tagMap };
+}
+
 async function loadGroupData(env, fs, gid, lastChangeMs, nowMs) {
   const key = `group:${gid}`;
   if (env.CACHE) {
@@ -73,13 +98,15 @@ async function loadGroupData(env, fs, gid, lastChangeMs, nowMs) {
       return { ...cached, fromCache: true };
     }
   }
-  const [events, subs] = await Promise.all([
+  const [events, subs, cals, tags] = await Promise.all([
     fs.listDocs(`groups/${gid}/events`),
     fs.listDocs(`groups/${gid}/pushSubscriptions`),
+    fs.listDocs(`groups/${gid}/calendars`).catch(() => []),
+    fs.listDocs(`groups/${gid}/personTags`).catch(() => []),
   ]);
-  // 只留算提醒需要的行程(沒刪除、有設提醒),縮小快取
-  const slim = events.filter(e => !e.data.deleted && (e.data.reminder != null || e.data.reminder2 != null));
-  const data = { lastChangeMs, fetchedAt: nowMs, events: slim, subs };
+  // 只留沒刪除的行程(提醒和 Google 日曆同步都用這份),照片不在這裡所以不大
+  const live = events.filter(e => !e.data.deleted);
+  const data = { lastChangeMs, fetchedAt: nowMs, events: live, subs, names: namesOf(cals, tags) };
   if (env.CACHE) await env.CACHE.put(key, JSON.stringify(data)).catch(e => console.warn('寫入快取失敗', e.message));
   return { ...data, fromCache: false };
 }
@@ -111,13 +138,17 @@ async function run(env) {
 
   for (const group of groups) {
     const gid = group.id;
-    let events, subs, fromCache;
+    let events, subs, fromCache, names;
     try {
-      ({ events, subs, fromCache } = await loadGroupData(env, fs, gid, group.data.lastChangeMs || 0, nowMs));
+      ({ events, subs, fromCache, names } = await loadGroupData(env, fs, gid, group.data.lastChangeMs || 0, nowMs));
     } catch (e) {
       console.error(`群組 ${gid} 讀取失敗`, e.message);
       continue;
     }
+    // Google 日曆同步:內容沒變就不打 API(用 KV 裡的雜湊比對),所以每 5 分鐘跑一次也幾乎沒成本
+    const calId = gcalTarget(env, gid);
+    if (calId && names) await syncToGoogle(env, serviceAccount, gid, calId, events, names).catch(e => console.error('Google 日曆同步失敗', e.message));
+
     if (!subs.length || !events.length) continue;
 
     const dueList = [];

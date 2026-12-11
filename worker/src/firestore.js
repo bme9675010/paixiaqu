@@ -21,16 +21,18 @@ function pemToArrayBuffer(pem) {
   return bytes.buffer;
 }
 
-let cachedToken = null; // { token, exp }
+const cachedTokens = {}; // scope -> { token, exp }
 
-async function getAccessToken(serviceAccount) {
-  if (cachedToken && cachedToken.exp > Date.now() / 1000 + 60) return cachedToken.token;
+// 用服務帳戶換 access token;scope 預設是 Firestore,Google 日曆同步會傳 calendar scope
+export async function getAccessToken(serviceAccount, scope = 'https://www.googleapis.com/auth/datastore') {
+  const cached = cachedTokens[scope];
+  if (cached && cached.exp > Date.now() / 1000 + 60) return cached.token;
 
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'JWT' };
   const claims = {
     iss: serviceAccount.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
+    scope,
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 3600,
@@ -54,8 +56,8 @@ async function getAccessToken(serviceAccount) {
   });
   if (!resp.ok) throw new Error('取得 Google access token 失敗: ' + await resp.text());
   const data = await resp.json();
-  cachedToken = { token: data.access_token, exp: now + data.expires_in };
-  return cachedToken.token;
+  cachedTokens[scope] = { token: data.access_token, exp: now + data.expires_in };
+  return data.access_token;
 }
 
 // Firestore REST 文件物件 <-> 一般 JS 物件 的簡易轉換(只處理本專案會用到的型別)

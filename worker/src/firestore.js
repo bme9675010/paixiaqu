@@ -122,6 +122,15 @@ export function makeFirestoreClient(serviceAccount, projectId) {
       return out;
     },
 
+    // 讀單一文件,不存在回傳 null
+    async getDoc(path) {
+      const resp = await authedFetch(`${base}/${path}`);
+      if (resp.status === 404) return null;
+      if (!resp.ok) throw new Error(`getDoc ${path} 失敗: ${await resp.text()}`);
+      const d = await resp.json();
+      return { id: d.name.split('/').pop(), data: decodeFields(d.fields || {}) };
+    },
+
     async deleteDoc(path) {
       const resp = await authedFetch(`${base}/${path}`, { method: 'DELETE' });
       if (!resp.ok && resp.status !== 404) throw new Error(`deleteDoc ${path} 失敗: ${await resp.text()}`);

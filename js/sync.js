@@ -268,9 +268,11 @@ export const sync = {
     const c = window.APP_CONFIG || {};
     if (!c.WORKER_URL) return;
     try {
+      // 附上登入憑證,Worker 會確認呼叫者是群組成員才發通知
+      const idToken = await fb.auth.currentUser.getIdToken();
       await fetch(`${c.WORKER_URL}/notify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ groupId, excludeUid: fb.uid, title, text, eventId: ev ? ev.id : null, occMs: ev ? new Date(ev.start).getTime() : null }),
       });
     } catch (e) { console.warn('即時通知發送失敗', e); }

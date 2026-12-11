@@ -2,6 +2,7 @@ import { sendWebPush } from './webpush.js';
 import { makeFirestoreClient } from './firestore.js';
 import { occurrencesInRange } from './occurrences.js';
 import { syncToGoogle } from './gcal.js';
+import { verifyIdToken } from './auth.js';
 
 // 哪些群組要同步到哪個 Google 日曆:wrangler.jsonc 的 GCAL_CALENDARS = {"群組id": "日曆id"}
 function gcalTarget(env, gid) {
@@ -14,7 +15,7 @@ const timeFmt = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 export default {
@@ -29,9 +30,12 @@ export default {
       for (const [k, v] of Object.entries(CORS_HEADERS)) resp.headers.set(k, v);
       return resp;
     }
-    // 方便手動觸發測試:瀏覽器打開 Worker 網址即可立刻跑一次提醒檢查
-    await run(env);
-    return new Response('ok\n');
+    // 手動觸發一次檢查(測試用):要帶正確的 ?key=,避免任何人一直打這個網址消耗 Firestore 額度
+    if (env.MANUAL_RUN_TOKEN && url.searchParams.get('key') === env.MANUAL_RUN_TOKEN) {
+      await run(env);
+      return new Response('ok\n');
+    }
+    return new Response('not found\n', { status: 404 });
   },
 };
 
@@ -40,11 +44,20 @@ export default {
 async function handleNotify(req, env, ctx) {
   let body;
   try { body = await req.json(); } catch { return new Response('bad json', { status: 400 }); }
-  const { groupId, excludeUid, title, text, eventId, occMs } = body || {};
-  if (!groupId || !title || !text) return new Response('missing fields', { status: 400 });
+  const { groupId, title, text, eventId, occMs } = body || {};
+  if (!groupId || !title || !text || typeof groupId !== 'string') return new Response('missing fields', { status: 400 });
+  if (String(title).length > 80 || String(text).length > 300) return new Response('too long', { status: 400 });
 
+  // 身分驗證:必須附上 App 的 Firebase 登入憑證,而且呼叫者必須是這個群組的成員。
+  // (以前沒驗證,知道群組 id 的人就能對家人手機發假通知、或一直呼叫消耗額度)
+  const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  const uid = token ? await verifyIdToken(token, env.FIREBASE_PROJECT_ID) : null;
+  if (!uid) return new Response('unauthorized', { status: 401 });
   const serviceAccount = JSON.parse(env.GCP_SERVICE_ACCOUNT_JSON);
   const fs = makeFirestoreClient(serviceAccount, env.FIREBASE_PROJECT_ID);
+  const member = await fs.getDoc(`groups/${groupId}/members/${uid}`).catch(() => null);
+  if (!member) return new Response('forbidden', { status: 403 });
+  const excludeUid = uid; // 不通知自己(以憑證裡的身分為準,不信任前端傳的值)
   const subs = await fs.listDocs(`groups/${groupId}/pushSubscriptions`).catch(() => []);
 
   // 有人改行程 → 順便同步到 Google 日曆(等幾秒讓 App 的寫入先完成)

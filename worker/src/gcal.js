@@ -144,3 +144,122 @@ export async function syncToGoogle(env, serviceAccount, gid, calendarId, events,
   console.log(`Google 日曆同步 ${gid}: 寫入 ${upserted}、刪除 ${deleted}、失敗 ${errors}、待處理 ${remaining}`);
   return { upserted, deleted, errors, remaining };
 }
+
+// ───────────────────────── Google → 排下去(只收「新增」)─────────────────────────
+// 使用者的 agent(讀 Gmail 後)把行程加到 Google「排下去」日曆 → 這裡發現「不是排下去同步過去的」行程,
+// 就建成排下去的行程(全家同步、提醒推播都會有),再把 Google 上那筆原始的刪掉,
+// 之後由上面的 syncToGoogle 用排下去自己的 id 重新寫回 Google(避免重複)。
+// 用 Google 的 syncToken 只抓有變動的部分,平常每次只打 1 個 API。
+
+const IMPORT_MAX = 8; // 每輪最多匯入幾筆(Workers 免費方案對外請求數有限)
+const WD_IDX = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+
+function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+}
+
+function parseRRule(recurrence) {
+  const line = (recurrence || []).find(r => r.startsWith('RRULE:'));
+  if (!line) return {};
+  const p = Object.fromEntries(line.slice(6).split(';').map(kv => kv.split('=')));
+  const freq = { DAILY: 'daily', WEEKLY: 'weekly', MONTHLY: 'monthly', YEARLY: 'yearly' }[p.FREQ];
+  if (!freq) return {};
+  const out = { repeat: freq, interval: p.INTERVAL ? Number(p.INTERVAL) : null };
+  if (freq === 'weekly' && p.BYDAY) {
+    const days = p.BYDAY.split(',').map(d => WD_IDX[d.slice(-2)]).filter(d => d !== undefined);
+    if (days.length) out.byDay = days;
+  }
+  if (p.UNTIL) {
+    // UNTIL 可能是 20270101 或 20270101T155959Z,取台灣時間的日期
+    const u = p.UNTIL.length === 8 ? Date.parse(`${p.UNTIL.slice(0, 4)}-${p.UNTIL.slice(4, 6)}-${p.UNTIL.slice(6, 8)}T00:00:00+08:00`)
+      : Date.parse(`${p.UNTIL.slice(0, 4)}-${p.UNTIL.slice(4, 6)}-${p.UNTIL.slice(6, 8)}T${p.UNTIL.slice(9, 11)}:${p.UNTIL.slice(11, 13)}:00Z`);
+    if (Number.isFinite(u)) out.repeatUntil = tpeYMD(u);
+  }
+  return out;
+}
+
+function fromGoogleEvent(item, calendarId) {
+  let allDay, startAt, endAt;
+  if (item.start?.date) {
+    allDay = true;
+    startAt = new Date(Date.parse(item.start.date + 'T00:00:00+08:00')).toISOString();
+    const lastDay = addDaysYMD(item.end?.date || addDaysYMD(item.start.date, 1), -1); // Google 結束日不含當天
+    endAt = new Date(Date.parse((lastDay < item.start.date ? item.start.date : lastDay) + 'T23:59:00+08:00')).toISOString();
+  } else if (item.start?.dateTime) {
+    allDay = false;
+    startAt = new Date(item.start.dateTime).toISOString();
+    endAt = new Date(item.end?.dateTime || Date.parse(item.start.dateTime) + 3600000).toISOString();
+  } else return null;
+  const popup = (item.reminders?.overrides || []).filter(r => r.method === 'popup').map(r => r.minutes);
+  const rr = parseRRule(item.recurrence);
+  return {
+    calendarId, title: item.summary || '(無標題)', allDay, startAt, endAt,
+    repeat: rr.repeat || 'none', repeatUntil: rr.repeatUntil || null, exdates: [],
+    interval: rr.interval || null, byDay: rr.byDay || null,
+    // Google 有設提醒就沿用;沒設就用預設:一般行程 30 分鐘前、整天行程當天早上 9 點
+    reminder: popup.length ? popup[0] : (allDay ? -540 : 30), reminder2: popup.length > 1 ? popup[1] : null,
+    color: null, tagIds: [], location: item.location || '', url: '',
+    notes: [item.description || '', '(從 Google 日曆匯入)'].filter(Boolean).join('\n\n'),
+    photoIds: [], createdBy: null, attendees: [], deleted: false, updatedAtMs: Date.now(),
+  };
+}
+
+// 回傳匯入的行程清單 [{id, title, startAt}]
+export async function importFromGoogle(env, serviceAccount, fs, gid, gcalId) {
+  if (!env.CACHE) return [];
+  const key = `gcalin:${gid}`;
+  let st = await env.CACHE.get(key, 'json').catch(() => null);
+  if (!st || st.calendarId !== gcalId) st = { calendarId: gcalId, syncToken: null };
+
+  const token = await getAccessToken(serviceAccount, CAL_SCOPE);
+  const H = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const base = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(gcalId)}/events`;
+
+  // 抓變動:有 syncToken 就只抓變動的;沒有(第一次)就全抓一次
+  const items = [];
+  let pageToken = '', nextSyncToken = null, pages = 0;
+  do {
+    const qs = new URLSearchParams({ maxResults: '250' });
+    if (st.syncToken) qs.set('syncToken', st.syncToken);
+    if (pageToken) qs.set('pageToken', pageToken);
+    const r = await fetch(`${base}?${qs}`, { headers: H });
+    if (r.status === 410) { // syncToken 過期 → 下次重新全抓
+      await env.CACHE.put(key, JSON.stringify({ calendarId: gcalId, syncToken: null }));
+      return [];
+    }
+    if (!r.ok) throw new Error('讀取 Google 日曆失敗 ' + r.status + ' ' + (await r.text()).slice(0, 200));
+    const data = await r.json();
+    items.push(...(data.items || []));
+    pageToken = data.nextPageToken || '';
+    nextSyncToken = data.nextSyncToken || nextSyncToken;
+  } while (pageToken && ++pages < 5);
+
+  // 只收「不是排下去自己同步過去的」、沒被取消的行程
+  const foreign = items.filter(i => i.status !== 'cancelled' && i.extendedProperties?.private?.paixiaqu !== '1' && !i.recurringEventId);
+  const imported = [];
+  if (foreign.length) {
+    // 放到「個人」行事曆(找不到就用第一本)
+    const cals = (await fs.listDocs(`groups/${gid}/calendars`)).filter(c => !c.data.deleted);
+    const cal = cals.find(c => c.data.name === '個人') || cals[0];
+    for (const item of foreign.slice(0, IMPORT_MAX)) {
+      const ev = fromGoogleEvent(item, cal ? cal.id : '');
+      if (!ev) continue;
+      const id = newId();
+      try {
+        await fs.putDoc(`groups/${gid}/events/${id}`, ev);
+        // 寫進排下去成功才刪 Google 原始那筆;之後 syncToGoogle 會用排下去的 id 寫回去
+        await fetch(`${base}/${encodeURIComponent(item.id)}`, { method: 'DELETE', headers: H });
+        imported.push({ id, title: ev.title, startAt: ev.startAt });
+      } catch (e) { console.error('匯入失敗', item.summary, e.message); }
+    }
+  }
+  // 還有沒處理完的就先不更新 syncToken,下一輪重抓(已匯入的那幾筆在 Google 已刪除,不會重複)
+  if (foreign.length <= IMPORT_MAX && nextSyncToken && nextSyncToken !== st.syncToken) {
+    await env.CACHE.put(key, JSON.stringify({ calendarId: gcalId, syncToken: nextSyncToken }));
+  }
+  if (imported.length) {
+    await fs.patchFields(`groups/${gid}`, { lastChangeMs: Date.now() });
+    console.log(`從 Google 匯入 ${imported.length} 筆:`, imported.map(i => i.title).join('、'));
+  }
+  return imported;
+}

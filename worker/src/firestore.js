@@ -136,6 +136,17 @@ export function makeFirestoreClient(serviceAccount, projectId) {
       if (!resp.ok && resp.status !== 404) throw new Error(`deleteDoc ${path} 失敗: ${await resp.text()}`);
     },
 
+    // 只更新指定欄位(其他欄位保留)
+    async patchFields(path, obj) {
+      const mask = Object.keys(obj).map(k => 'updateMask.fieldPaths=' + encodeURIComponent(k)).join('&');
+      const resp = await authedFetch(`${base}/${path}?${mask}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: encodeFields(obj) }),
+      });
+      if (!resp.ok) throw new Error(`patchFields ${path} 失敗: ${await resp.text()}`);
+    },
+
     // 建立/覆寫一份文件(全量覆蓋,不是 merge)
     async putDoc(path, obj) {
       const resp = await authedFetch(`${base}/${path}`, {

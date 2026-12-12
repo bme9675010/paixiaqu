@@ -1,7 +1,7 @@
 import { sendWebPush } from './webpush.js';
 import { makeFirestoreClient } from './firestore.js';
 import { occurrencesInRange } from './occurrences.js';
-import { syncToGoogle } from './gcal.js';
+import { syncToGoogle, importFromGoogle } from './gcal.js';
 import { verifyIdToken } from './auth.js';
 
 // 哪些群組要同步到哪個 Google 日曆:wrangler.jsonc 的 GCAL_CALENDARS = {"群組id": "日曆id"}
@@ -151,16 +151,31 @@ async function run(env) {
 
   for (const group of groups) {
     const gid = group.id;
+    // 先把 agent 加到 Google「排下去」日曆的新行程收進來
+    const calId = gcalTarget(env, gid);
+    let imported = [];
+    if (calId) imported = await importFromGoogle(env, serviceAccount, fs, gid, calId).catch(e => { console.error('Google 匯入失敗', e.message); return []; });
+
     let events, subs, fromCache, names;
     try {
-      ({ events, subs, fromCache, names } = await loadGroupData(env, fs, gid, group.data.lastChangeMs || 0, nowMs));
+      // 有匯入新行程就強制重讀(lastChangeMs 傳 -1 讓快取失效)
+      ({ events, subs, fromCache, names } = await loadGroupData(env, fs, gid, imported.length ? -1 : (group.data.lastChangeMs || 0), nowMs));
     } catch (e) {
       console.error(`群組 ${gid} 讀取失敗`, e.message);
       continue;
     }
     // Google 日曆同步:內容沒變就不打 API(用 KV 裡的雜湊比對),所以每 5 分鐘跑一次也幾乎沒成本
-    const calId = gcalTarget(env, gid);
     if (calId && names) await syncToGoogle(env, serviceAccount, gid, calId, events, names).catch(e => console.error('Google 日曆同步失敗', e.message));
+
+    // 通知家人:有行程從 Google 日曆匯入
+    for (const im of imported) {
+      const when = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(im.startAt));
+      for (const sub of subs) {
+        await sendWebPush({ endpoint: sub.data.endpoint, p256dh: sub.data.p256dh, auth: sub.data.auth },
+          { title: '📅 排下去', body: `從 Google 日曆新增了「${im.title}」(${when})`, eventId: im.id, occMs: Date.parse(im.startAt) },
+          { vapidPublicKey: env.VAPID_PUBLIC_KEY, vapidPrivateKey: env.VAPID_PRIVATE_KEY, vapidSubject: env.VAPID_SUBJECT, ttl: 3600 }).catch(() => {});
+      }
+    }
 
     if (!subs.length || !events.length) continue;
 
